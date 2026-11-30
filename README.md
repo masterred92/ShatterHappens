@@ -1,5 +1,12 @@
 # Shatter Happens
 
+[![MasterRed](https://img.shields.io/badge/MasterRed-Play%20smarter%20%7C%20Know%20more-DB353A?labelColor=141416)](https://github.com/masterred92) ![WoW: Forever](https://img.shields.io/badge/WoW%3A%20Forever-Interface%2016001-C8A165?labelColor=141416) ![Independent developer](https://img.shields.io/badge/Independent-Developer-E7E7EA?labelColor=141416)
+
+**Track Fingers of Frost and Ice Lance usage, with post-combat statistics.**
+
+[Download on CurseForge](https://www.curseforge.com/wow/addons/shatter-happens) · [Frost Mage Suite](https://github.com/masterred92/FrostMageSuite) · [All MasterRed addons](https://github.com/masterred92)
+
+
 A Fingers of Frost and Ice Lance ledger for Frost Mages on **WoW: Forever** (Interface 16001). Version 1.0.1. Part of Kenny's
 Frost Suite, and it works alone.
 
