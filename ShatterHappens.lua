@@ -44,6 +44,7 @@ SH.fight = newCounts()
 SH.lastFight = nil
 SH.modes = { fingers = "none", frozen = "none" }
 SH.lit = {}
+local meterFight -- capture session identity for the current or recently ended fight
 local fofState -- { inst, apps, exp } of the Fingers buff last seen (aura mode)
 
 local function now() return C.Clock() end
@@ -147,25 +148,55 @@ end
 
 -- ---------- Blizzard's damage meter (after combat only) ----------
 local function playerGUID() return UnitGUID and UnitGUID("player") end
-function SH.MeterSource()
-  local M = C_DamageMeter
-  if not (M and M.GetCombatSessionSourceFromType) then return nil end
-  local cur = Enum and Enum.DamageMeterSessionType and Enum.DamageMeterSessionType.Current or 1
+local function sessionIDs()
+  local api = C_DamageMeter and C_DamageMeter.GetAvailableCombatSessions
+  if not api then return nil end
+  local ok, sessions = pcall(api)
+  if not ok or type(sessions) ~= "table" or C.IsSecret(sessions) then return nil end
+  local ids = {}
+  for _, entry in ipairs(sessions) do
+    if type(entry) ~= "table" or C.IsSecret(entry) then return nil end
+    local id = C.SafeNumber(entry.sessionID)
+    if not id then return nil end
+    ids[id] = true
+  end
+  return ids
+end
+
+local function observeSession(_, sessionID)
+  local f, id = meterFight, C.SafeNumber(sessionID)
+  if not f or not f.previousIDs or not id or f.previousIDs[id] then return end
+  if f.meterID and f.meterID ~= id then f.ambiguous = true end
+  f.meterID = id
+end
+
+local function invalidateMeter()
+  if meterFight then meterFight.ambiguous = true end
+end
+
+function SH.MeterSource(f)
+  if C.InCombat() or not (f and f.meterID and not f.ambiguous) then return nil end
+  local ids = sessionIDs()
+  if not ids or not ids[f.meterID] or not C_DamageMeter.GetCombatSessionSourceFromID then return nil end
+  for id in pairs(ids) do
+    if id ~= f.meterID and not f.previousIDs[id] then return nil end
+  end
   local dmg = Enum and Enum.DamageMeterType and Enum.DamageMeterType.DamageDone or 0
-  local ok, src = pcall(M.GetCombatSessionSourceFromType, cur, dmg, playerGUID())
-  if ok and type(src) == "table" then return src end
-  return nil
+  local ok, src = pcall(C_DamageMeter.GetCombatSessionSourceFromID, f.meterID, dmg, playerGUID())
+  if ok and type(src) == "table" and not C.IsSecret(src) then return src end
 end
 -- { total, lance, rows } in plain numbers, or nil, why ("secret" in combat, "no meter data").
 function SH.ReadMeter(src)
-  src = src or SH.MeterSource()
-  if type(src) ~= "table" then return nil, "no meter data" end
+  if type(src) ~= "table" or C.IsSecret(src) then return nil, "no meter data" end
   local total = C.SafeNumber(src.totalAmount)
-  if not total then return nil, "secret" end
+  if not (total and total >= 0 and total < math.huge) then return nil, "secret" end
   local out = { total = total, lance = 0, rows = {}, split = false }
-  for _, sp in ipairs(type(src.combatSpells) == "table" and src.combatSpells or {}) do
+  local spells = src.combatSpells
+  if type(spells) ~= "table" or C.IsSecret(spells) then return nil, "secret" end
+  for _, sp in ipairs(spells) do
+    if type(sp) ~= "table" or C.IsSecret(sp) then return nil, "secret" end
     local id, amount = C.SafeNumber(sp.spellID), C.SafeNumber(sp.totalAmount)
-    if not (id and amount) then return nil, "secret" end
+    if not (id and amount and amount >= 0 and amount < math.huge) then return nil, "secret" end
     out.rows[#out.rows + 1] = { spellID = id, amount = amount }
     if SH.LANCE[id] then out.lance = out.lance + amount; out.split = true end
   end
@@ -180,9 +211,30 @@ function SH.Short(n)
 end
 
 -- ---------- fights ----------
+local function finishFight(f)
+  if meterFight ~= f or not f.counts then return end
+  meterFight = nil
+  local m = SH.ReadMeter(SH.MeterSource(f))
+  local res = { counts = f.counts, metered = m ~= nil, split = m and m.split, total = m and m.total,
+    lance = m and m.split and m.lance or nil, meter = m, averageKnown = not f.hiddenCast }
+  if db then
+    db.session.fights = db.session.fights + 1
+    if m and m.split then
+      db.session.lanceDmg = db.session.lanceDmg + m.lance
+      db.session.total = db.session.total + m.total
+      if res.averageKnown then db.session.measuredLances = db.session.measuredLances + f.counts.lances end
+      db.meterSplits = true
+    end
+  end
+  SH.lastFight = res
+  SH.Paint()
+end
+
 function SH.StartFight()
+  if meterFight and meterFight.counts then finishFight(meterFight) end
   SH.fightStarted = SH.known
   if not SH.known then SH.Paint(); return end -- no Ice Lance yet: no ledger, no empty fights in the session
+  meterFight = { previousIDs = sessionIDs() }
   SH.fight = newCounts()
   SH.EvaluateModes()
   fofState = nil
@@ -192,29 +244,16 @@ function SH.StartFight()
 end
 
 function SH.EndFight()
-  local started = SH.fightStarted
+  if not SH.fightStarted then SH.Paint(); return end
   SH.fightStarted = nil
-  if not (SH.known and started) then SH.Paint(); return nil end -- only fights that started with Ice Lance known
-  local f = SH.fight
-  local m = SH.ReadMeter()
-  local res = { counts = f, metered = m ~= nil, split = m and m.split, total = m and m.total, lance = m and m.split and m.lance or nil }
-  if db then
-    db.session.fights = db.session.fights + 1
-    if m and m.split then
-      db.session.lanceDmg = db.session.lanceDmg + m.lance
-      db.session.total = db.session.total + m.total
-      db.session.measuredLances = db.session.measuredLances + f.lances
-      db.meterSplits = true
-    end
-  end
-  SH.lastFight = res
-  if SH.reset and not C.InCombat() then SH.reset:Show() end
-  SH.Paint()
-  return res
+  local f = meterFight
+  f.counts, SH.fight = SH.fight, newCounts()
+  C_Timer.After(1, function() finishFight(f) end)
 end
 
 function SH.ResetSession()
   if C.InCombat() then return false end
+  meterFight, SH.fightStarted = nil, nil
   db.session = newSession()
   SH.lastFight = nil
   SH.Paint()
@@ -223,8 +262,8 @@ end
 
 -- ---------- box ----------
 local function pct(a, b) return (b and b > 0) and ("%d%%"):format(math.floor(a / b * 100 + 0.5)) or "-" end
-function SH.Lines()
-  local f = SH.fight
+function SH.Lines(f)
+  f = f or SH.fight
   local fingers = SH.modes.fingers == "none" and L["Fingers hidden"]
     or ((SH.modes.fingers == "alert" and L["alerts"] or L["gained"]) .. " " .. f.gained .. " · " .. L["spent"] .. " " .. f.spent
       .. (SH.modes.fingers == "aura" and (" · " .. L["expired"] .. " " .. f.expired) or "")) -- expiry is only seen on the buff itself
@@ -240,8 +279,8 @@ function SH.Paint()
     return
   end
   FS.ClearLines(KEY)
-  local fl, ll = SH.Lines()
   if C.InCombat() then
+    local fl, ll = SH.Lines()
     if FS.Glowing() ~= KEY then FS.Headline(KEY, L["this fight"], "ShardLilac") end
     FS.Line(KEY, 1, fl); FS.Line(KEY, 2, ll)
     FS.Status(KEY, SH.modes.fingers == "none" and L["counting procs only"] or "", "Mist")
@@ -253,11 +292,12 @@ function SH.Paint()
     FS.Headline(KEY, L["No fights yet."], "Mist")
     FS.Line(KEY, 1, L["Use Frost spells and your Fingers of Frost show up here."], true) -- may wrap: takes lines 1-2
   else
+    local fl, ll = SH.Lines(r.counts)
     FS.Headline(KEY, L["last fight"], "ShardLilac")
     FS.Line(KEY, 1, fl); FS.Line(KEY, 2, ll)
     if r.split then
       FS.Line(KEY, 3, ("|cffffd100%s|r %s (%s) · %s %s"):format(L["Ice Lance:"], SH.Short(r.lance), pct(r.lance, r.total),
-        L["avg"], r.counts.lances > 0 and SH.Short(r.lance / r.counts.lances) or "-"))
+        L["avg"], r.averageKnown and r.counts.lances > 0 and SH.Short(r.lance / r.counts.lances) or "-"))
     else
       FS.Line(KEY, 3, r.metered and L["counting procs only (the meter has no Ice Lance line)"] or L["counting procs only"])
     end
@@ -274,8 +314,8 @@ function SH.Height() return FS.BodyHeight(SH.modes.fingers == "none" and 3 or 2)
 function SH.IdleHeight() return FS.BodyHeight(SH.lastFight and 3 or 2, true) end
 
 function SH.MeterLines()
-  local m, why = SH.ReadMeter()
-  if not m then return { "meter: " .. tostring(why) .. (why == "secret" and " (numbers are secret in combat; try after the fight)" or "") } end
+  local m = SH.lastFight and SH.lastFight.meter
+  if not m then return { "meter: no verified fight data" } end
   local out = { ("meter: total %s, Ice Lance %s (%s), lists Ice Lance separately: %s"):format(SH.Short(m.total), SH.Short(m.lance),
     pct(m.lance, m.total), tostring(m.split)) }
   for i = 1, math.min(8, #m.rows) do
@@ -312,7 +352,8 @@ end
 local ev = CreateFrame("Frame")
 ev:RegisterEvent("ADDON_LOADED")
 for _, e in ipairs({ "PLAYER_LOGIN", "SPELLS_CHANGED", "PLAYER_REGEN_DISABLED", "PLAYER_REGEN_ENABLED", "PLAYER_TARGET_CHANGED",
-  "SPELL_ACTIVATION_OVERLAY_GLOW_SHOW", "SPELL_ACTIVATION_OVERLAY_GLOW_HIDE" }) do ev:RegisterEvent(e) end
+  "DAMAGE_METER_COMBAT_SESSION_UPDATED", "DAMAGE_METER_RESET",
+    "SPELL_ACTIVATION_OVERLAY_GLOW_SHOW", "SPELL_ACTIVATION_OVERLAY_GLOW_HIDE" }) do ev:RegisterEvent(e) end
 ev:RegisterUnitEvent("UNIT_SPELLCAST_SUCCEEDED", "player")
 ev:RegisterUnitEvent("UNIT_AURA", "player", "target")
 
@@ -332,10 +373,9 @@ end
 local handlers = {
   PLAYER_LOGIN = refresh, SPELLS_CHANGED = refresh,
   PLAYER_REGEN_DISABLED = SH.StartFight,
-  PLAYER_REGEN_ENABLED = function()
-    SH.CheckKnown() -- EndFight paints in 1 s
-    C_Timer.After(1, function() Core.SafeCall("endFight", SH.EndFight) end)
-  end,
+  PLAYER_REGEN_ENABLED = function() SH.CheckKnown(); SH.EndFight() end,
+  DAMAGE_METER_COMBAT_SESSION_UPDATED = observeSession,
+  DAMAGE_METER_RESET = invalidateMeter,
   PLAYER_TARGET_CHANGED = function() SH.EvaluateModes() end,
   UNIT_AURA = function(unit)
     if unit == "player" then SH.ScanFingers(); SH.Paint()
@@ -346,7 +386,12 @@ local handlers = {
     end
   end,
   UNIT_SPELLCAST_SUCCEEDED = function(unit, _, spellID)
-    if unit ~= "player" or C.IsSecret(spellID) or not SH.LANCE[spellID] then return end
+    if unit ~= "player" then return end
+    if C.IsSecret(spellID) then
+      if meterFight and SH.fightStarted then meterFight.hiddenCast = true end
+      return
+    end
+    if not SH.LANCE[spellID] then return end
     SH.OnLance(spellID); SH.Paint()
   end,
   SPELL_ACTIVATION_OVERLAY_GLOW_SHOW = function(id) SH.OnGlow(true, id) end,
@@ -377,8 +422,8 @@ ev:SetScript("OnEvent", function(_, event, ...)
 end)
 
 Core.Setup({ cmd = "/frost shatter",
-  required = { "C_Timer.After", "C_DamageMeter.GetCombatSessionSourceFromType" },
-  optional = { "C_UnitAuras.GetPlayerAuraBySpellID", "C_UnitAuras.GetUnitAuraBySpellID", "C_Secrets.HasSecretRestrictions",
+  required = { "C_Timer.After" },
+  optional = { "C_DamageMeter.GetAvailableCombatSessions", "C_DamageMeter.GetCombatSessionSourceFromID", "C_UnitAuras.GetPlayerAuraBySpellID", "C_UnitAuras.GetUnitAuraBySpellID", "C_Secrets.HasSecretRestrictions",
     "C_Secrets.GetSpellAuraSecrecy", "C_Secrets.ShouldSpellAuraBeSecret", "C_SpellActivationOverlay.IsSpellOverlayed",
     "C_AddOns.IsAddOnLoaded", "C_SpellBook.IsSpellKnown", "AbbreviateNumbers", "UnitGUID" },
   db = function() return db end,
