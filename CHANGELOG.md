@@ -1,3 +1,7 @@
+## 1.0.2
+
+- Preserve fight counts across rapid pulls and resets, and read Ice Lance damage only from a verified meter session.
+
 # Changelog
 
 ## 1.0.1 (Nov 20, 2026)

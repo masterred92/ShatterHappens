@@ -17,7 +17,12 @@ local function reset()
   W.fire("PLAYER_LOGIN")
 end
 local function fight() W.combat = true; W.fire("PLAYER_REGEN_DISABLED") end
-local function endFight() W.combat = false; W.fire("PLAYER_REGEN_ENABLED"); W.advance(1.1) end
+local function meterUpdate()
+  W.meterID = (W.meterID or 7) + 1
+  W.fire("DAMAGE_METER_COMBAT_SESSION_UPDATED", 0, W.meterID)
+end
+local function leaveCombat() W.combat = false; W.fire("PLAYER_REGEN_ENABLED") end
+local function endFight() meterUpdate(); leaveCombat(); W.advance(1.1) end
 
 check(row.headText == "No fights yet." and SH.reset.shown, "idle: No fights yet + Reset button")
 -- r4 layout: Reset (18 px at y +7, top edge 25 px above the bottom) sits under all text.
@@ -95,6 +100,25 @@ endFight()
 check(SH.ResetSession() == true and KennyShatterHappensDB.session.fights == 0, "reset out of combat")
 W.prints = {}; SH.Slash("debug"); SH.Slash("meter")
 check(#W.prints >= 7, "debug + meter print")
+
+-- Rapid pulls preserve the previous ledger, and reset invalidates pending commits.
+reset(); fight(); S.cast(LANCE); leaveCombat(); W.advance(0.2)
+fight(); S.cast(LANCE); S.cast(LANCE); W.advance(1.1)
+check(SH.fightStarted and SH.lastFight and SH.lastFight.counts.lances == 1, "first fight retained, second still active")
+endFight()
+check(SH.Session().fights == 2 and SH.lastFight.counts.lances == 2, "rapid pulls are finalized once each")
+fight(); S.cast(LANCE); leaveCombat(); SH.ResetSession(); W.advance(1.1)
+check(SH.Session().fights == 0 and SH.lastFight == nil, "reset prevents a pending finish from restoring counts")
+
+-- The Current source may still be populated when no new session can be attributed to this fight.
+fight(); S.cast(LANCE); W.meter = { total = 100, rows = { { LANCE, 100 } } }; leaveCombat(); W.advance(1.1)
+check(SH.lastFight and not SH.lastFight.metered and SH.Session().lanceDmg == 0, "meter without a matching new session remains unavailable")
+fight(); S.cast(LANCE); meterUpdate(); meterUpdate(); leaveCombat(); W.advance(1.1)
+check(not SH.lastFight.metered, "multiple candidate sessions remain unavailable")
+fight(); S.cast(LANCE); meterUpdate(); W.fire("DAMAGE_METER_RESET"); leaveCombat(); W.advance(1.1)
+check(not SH.lastFight.metered, "meter reset invalidates session attribution")
+fight(); S.cast(LANCE); meterUpdate(); leaveCombat(); W.advance(1.1)
+check(SH.lastFight.split and SH.lastFight.lance == 100, "a unique observed meter ID can be read")
 
 -- 7. Not a Mage: hidden.
 reset(); W.class = "WARRIOR"; W.fire("SPELLS_CHANGED")
